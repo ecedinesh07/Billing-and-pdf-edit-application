@@ -1308,30 +1308,37 @@ Never log:
 
 # 23. Data Retention
 
-This must be decided before production.
+A document stays until the user downloads it, or until it has had no activity for 30 minutes. A document that is open in the editor is never removed by the cleanup.
 
-Recommended initial policy:
+While the user is still editing and has not downloaded, the original remains the source for preview and export.
 
-```text
-Original document
-       |
-       +--> retained while user session/project requires it
-       |
-       +--> deleted according to retention policy
-```
+## Download
 
-Temporary OCR/rendering files should have a shorter lifetime.
+The download click builds the export and sends the file. After that send finishes, that document is removed:
 
-Example policy:
+- `storage/originals/{documentId}/`
+- `storage/working/{documentId}/`
+- `storage/exports/{documentId}/`
+- Database rows for that document: the document, its pages, text blocks, edit operations, and export jobs
 
-```text
-Temporary files: 1–24 hours
-Unfinished documents: configurable
-Completed documents: user-controlled
-Deleted documents: hard-delete after retention period
-```
+A later download of the same document is not possible after this.
 
-The exact policy must be finalized based on product/legal requirements.
+## No download
+
+A cleanup runs every 30 minutes. It removes a document only when both are true:
+
+- The document has never been downloaded.
+- Its last activity is more than 30 minutes ago.
+
+Activity means the upload, any change to the document, and the editor's heartbeat. While the document is open, the editor sends a heartbeat to the server every 5 minutes.
+
+That pass removes the same storage paths and database rows listed above.
+
+## Active documents
+
+The cleanup keeps every document with activity in the last 30 minutes, including its original, working files, exports, and database rows. A user can keep editing for longer than 30 minutes: the heartbeat keeps the document alive while the editor is open.
+
+When the user closes the editor without downloading, the heartbeats stop. The document is removed by the first cleanup run after 30 minutes without activity, so it can remain for up to about 60 minutes after the editor was closed.
 
 ---
 
@@ -1573,7 +1580,7 @@ Firebase Hosting is suitable for the Angular frontend on the Spark plan, but Pyt
 
 Original files and generated files can become the largest storage component.
 
-**Recommendation:** establish file-size, retention and deletion rules from the beginning.
+**Decision:** retention is fixed in §23. Files are removed after a completed download. Otherwise a cleanup every 30 minutes removes only undownloaded documents with no activity for 30 minutes; documents open in the editor are kept.
 
 ---
 
@@ -1649,26 +1656,28 @@ If 2500 occurs five times, the AI must not guess.
 
 The following should be finalized before implementation starts:
 
-1. Maximum upload file size.
-2. Maximum PDF page count.
-3. Supported image formats beyond JPG/PNG.
-4. Whether output image format must always match input.
-5. Whether image input can be exported as PDF.
-6. Document retention period.
-7. Whether login is mandatory in MVP.
-8. Whether anonymous/free editing is allowed.
-9. OCR engine selection.
-10. Exact font matching strategy.
-11. Whether table/cell editing is Phase 1 or Phase 2.
-12. Whether handwritten text is supported.
-13. Supported language list for MVP.
-14. Whether original-vs-edited comparison is required.
-15. Whether edit history is visible to users.
-16. Whether a corrected-document watermark/label is required for any workflows.
-17. Backend hosting provider for the initial free deployment.
-18. PostgreSQL hosting provider.
-19. Maximum concurrent processing jobs.
-20. Whether AI/conversational editing requires login/quota enforcement.
+Current status of each item is tracked in `docs/OPEN_DECISIONS.md`.
+
+1. Maximum upload file size — **default:** 20 MB (confirm before production).
+2. Maximum PDF page count — **default:** 50 (confirm before production).
+3. Supported image formats — **decided:** PNG and JPG/JPEG only.
+4. Whether output image format must always match input — **decided:** yes, when downloaded as an image.
+5. Whether image input can be exported as PDF — **decided:** yes; the user chooses image or PDF at download.
+6. Document retention period — **decided** (see §23): delete after the download is fully sent; if there is no download, a cleanup every 30 minutes removes only documents with no activity for 30 minutes. A document open in the editor is kept.
+7. Whether login is mandatory in MVP — **later:** login (Google and Microsoft/Outlook sign-in) is a future implementation, not in the MVP.
+8. Whether anonymous/free editing is allowed — **decided:** allowed for now.
+9. OCR engine selection — **to explore**; discuss later, including license review.
+10. Exact font matching strategy — **to explore.**
+11. Whether table/cell editing is Phase 1 or Phase 2 — **decided:** Phase 2.
+12. Whether handwritten text is supported — **decided:** not in the MVP; future support **to explore.**
+13. Supported language list for MVP — **decided:** English and Indian languages; Tamil is required for the MVP.
+14. Whether original-vs-edited comparison is required — **decided:** not required.
+15. Whether edit history is visible to users — **default:** shown in the MVP UI.
+16. Whether a corrected-document watermark/label is required for any workflows — **decided:** not in the MVP; future implementation.
+17. Backend hosting provider for the initial free deployment — **decided:** Render (free tier); frontend on Firebase Hosting.
+18. PostgreSQL hosting provider — **decided:** Neon (free tier).
+19. Maximum concurrent processing jobs — **decided:** 3, configurable.
+20. Whether AI/conversational editing requires login/quota enforcement — **decided:** yes; future implementation (Phase 2).
 
 ---
 

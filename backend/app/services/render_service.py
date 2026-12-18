@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import fitz  # PyMuPDF
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from app.models.document import OperationType
@@ -88,6 +89,28 @@ class RenderService:
             self._render_pdf(original, dest, edits)
         else:
             self._render_image(original, dest, edits, glyph_sources=glyph_sources or [])
+
+    def render_pdf_page_preview(
+        self,
+        *,
+        original: Path,
+        page_number: int,
+        edits: list[AppliedEdit],
+        dest: Path,
+        dpi: int = 144,
+    ) -> None:
+        """Raster one page with its edits applied, without saving an edited PDF.
+
+        Same edit pipeline as export, so the editor preview matches the download.
+        """
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        edits = [e for e in self.coalesce_edits(edits) if e.page_number == page_number]
+        doc = fitz.open(original)
+        try:
+            self._apply_pdf_edits(doc, edits)
+            doc[page_number - 1].get_pixmap(dpi=dpi).save(dest.as_posix())
+        finally:
+            doc.close()
 
     @staticmethod
     def coalesce_edits(edits: list[AppliedEdit]) -> list[AppliedEdit]:
@@ -165,67 +188,72 @@ class RenderService:
     def _render_pdf(self, original: Path, dest: Path, edits: list[AppliedEdit]) -> None:
         doc = fitz.open(original)
         try:
-            by_page: dict[int, list[AppliedEdit]] = {}
-            for edit in edits:
-                by_page.setdefault(edit.page_number, []).append(edit)
-
-            for page_number, page_edits in by_page.items():
-                if page_number < 1 or page_number > doc.page_count:
-                    continue
-                page = doc[page_number - 1]
-                pending: list[
-                    tuple[AppliedEdit, SpanStyle | None, fitz.Rect, bool, tuple[float, float, float]]
-                ] = []
-                redact_images = fitz.PDF_REDACT_IMAGE_NONE
-
-                for edit in page_edits:
-                    rect = self._rect_from_edit(page, edit)
-                    if rect is None:
-                        continue
-
-                    style = self._lookup_span_style(doc, page, rect, edit.old_value)
-                    cover = self._build_cover_rect(page, rect, edit, style)
-                    image_backed = self._cover_intersects_image(page, cover)
-                    if image_backed:
-                        # Blank scanned pixels under the edit; do not remove whole images.
-                        redact_images = fitz.PDF_REDACT_IMAGE_PIXELS
-
-                    fontsize = self._resolve_fontsize(style, edit, cover, image_backed)
-                    cover = self._widen_cover_for_text(page, cover, edit, style, fontsize)
-
-                    fill = self._sample_background(page, cover)
-                    # Redact only (no replacement text) so a default font is never injected here.
-                    page.add_redact_annot(cover, fill=fill)
-                    pending.append((edit, style, cover, image_backed, fill))
-
-                page.apply_redactions(
-                    images=redact_images,
-                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                    text=fitz.PDF_REDACT_TEXT_REMOVE,
-                )
-
-                for edit, style, cover, image_backed, fill in pending:
-                    # Paint sampled paper over the cover so no old glyphs can ghost
-                    # under the replacement (common on form/table PDFs).
-                    page.draw_rect(cover, color=fill, fill=fill, width=0, overlay=True)
-
-                    if edit.operation_type == OperationType.DELETE_TEXT.value:
-                        continue
-                    new_text = edit.new_value or ""
-                    if not new_text:
-                        continue
-                    self._draw_styled_text(
-                        page,
-                        new_text,
-                        style,
-                        cover,
-                        edit,
-                        image_backed=image_backed,
-                    )
-
+            self._apply_pdf_edits(doc, edits)
             doc.save(dest.as_posix(), garbage=4, deflate=True, clean=True)
         finally:
             doc.close()
+
+    def _apply_pdf_edits(self, doc: fitz.Document, edits: list[AppliedEdit]) -> None:
+        by_page: dict[int, list[AppliedEdit]] = {}
+        for edit in edits:
+            by_page.setdefault(edit.page_number, []).append(edit)
+
+        for page_number, page_edits in by_page.items():
+            if page_number < 1 or page_number > doc.page_count:
+                continue
+            page = doc[page_number - 1]
+            pending: list[
+                tuple[AppliedEdit, SpanStyle | None, fitz.Rect, bool, tuple[float, float, float]]
+            ] = []
+            redact_images = fitz.PDF_REDACT_IMAGE_NONE
+            # Read the page text once: the page is not changed until apply_redactions below,
+            # so every edit on this page can share it (was 3 full reads per edit).
+            text_dict = page.get_text("dict")
+
+            for edit in page_edits:
+                rect = self._rect_from_edit(page, edit)
+                if rect is None:
+                    continue
+
+                style = self._lookup_span_style(doc, page, rect, edit.old_value, text_dict)
+                cover = self._build_cover_rect(page, rect, edit, style, text_dict)
+                image_backed = self._cover_intersects_image(page, cover, text_dict)
+                if image_backed:
+                    # Blank scanned pixels under the edit; do not remove whole images.
+                    redact_images = fitz.PDF_REDACT_IMAGE_PIXELS
+
+                fontsize = self._resolve_fontsize(style, edit, cover, image_backed)
+                cover = self._widen_cover_for_text(page, cover, edit, style, fontsize)
+
+                fill = self._sample_background(page, cover)
+                # Redact only (no replacement text) so a default font is never injected here.
+                page.add_redact_annot(cover, fill=fill)
+                pending.append((edit, style, cover, image_backed, fill))
+
+            page.apply_redactions(
+                images=redact_images,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
+
+            for edit, style, cover, image_backed, fill in pending:
+                # Paint sampled paper over the cover so no old glyphs can ghost
+                # under the replacement (common on form/table PDFs).
+                page.draw_rect(cover, color=fill, fill=fill, width=0, overlay=True)
+
+                if edit.operation_type == OperationType.DELETE_TEXT.value:
+                    continue
+                new_text = edit.new_value or ""
+                if not new_text:
+                    continue
+                self._draw_styled_text(
+                    page,
+                    new_text,
+                    style,
+                    cover,
+                    edit,
+                    image_backed=image_backed,
+                )
 
     def _build_cover_rect(
         self,
@@ -233,6 +261,7 @@ class RenderService:
         rect: fitz.Rect,
         edit: AppliedEdit,
         style: SpanStyle | None,
+        text_dict: dict | None = None,
     ) -> fitz.Rect:
         """Union same-line value spans so fragmented OCR/text does not leave ghosts."""
         cover = fitz.Rect(style.bbox) if style else fitz.Rect(rect)
@@ -245,7 +274,8 @@ class RenderService:
         y_mid = (cover.y0 + cover.y1) / 2.0
         line_tol = max(3.0, cover.height * 0.9)
 
-        for block in page.get_text("dict").get("blocks", []):
+        text_dict = text_dict if text_dict is not None else page.get_text("dict")
+        for block in text_dict.get("blocks", []):
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
@@ -275,9 +305,12 @@ class RenderService:
         # Slight pad so anti-aliased glyph edges / descenders are fully covered.
         return fitz.Rect(cover.x0 - 0.75, cover.y0 - 0.75, cover.x1 + 0.75, cover.y1 + 0.75) & page.rect
 
-    def _cover_intersects_image(self, page: fitz.Page, cover: fitz.Rect) -> bool:
+    def _cover_intersects_image(
+        self, page: fitz.Page, cover: fitz.Rect, text_dict: dict | None = None
+    ) -> bool:
         """True only when the edit region itself sits on image pixels (scans)."""
-        for block in page.get_text("dict").get("blocks", []):
+        text_dict = text_dict if text_dict is not None else page.get_text("dict")
+        for block in text_dict.get("blocks", []):
             if block.get("type") == 1 and abs(fitz.Rect(block["bbox"]) & cover) > 1.0:
                 return True
         # Large full-page scan image: treat as image-backed when cover is on-page.
@@ -547,10 +580,11 @@ class RenderService:
         page: fitz.Page,
         rect: fitz.Rect,
         old_text: str | None,
+        text_dict: dict | None = None,
     ) -> SpanStyle | None:
         best: dict | None = None
         best_score = -1.0
-        raw = page.get_text("dict")
+        raw = text_dict if text_dict is not None else page.get_text("dict")
         for block in raw.get("blocks", []):
             if block.get("type") != 0:
                 continue
@@ -708,7 +742,9 @@ class RenderService:
                 self._compose_text_from_glyphs(working, new_text, atlas, style)
 
             suffix = dest.suffix.lower()
-            save_img = working.convert("RGB") if suffix in {".jpg", ".jpeg"} else working
+            opaque = working.getchannel("A").getextrema() == (255, 255)
+            # Drop the alpha channel when nothing is transparent: same pixels, faster and smaller PNG.
+            save_img = working.convert("RGB") if suffix in {".jpg", ".jpeg"} or opaque else working
             save_kwargs: dict = {}
             if suffix in {".jpg", ".jpeg"}:
                 save_kwargs["quality"] = 95
@@ -805,17 +841,13 @@ class RenderService:
         if width < 2 or height < 2:
             return [ink]
 
-        pix = crop.load()
+        arr = np.asarray(crop)
         # Adaptive ink cutoff from local paper brightness.
-        vals = [pix[x, y] for y in range(height) for x in range(0, width, max(1, width // 40))]
-        vals_sorted = sorted(vals)
-        paper = vals_sorted[int(len(vals_sorted) * 0.75)] if vals_sorted else 200
+        vals_sorted = np.sort(arr[:, :: max(1, width // 40)], axis=None)
+        paper = int(vals_sorted[int(len(vals_sorted) * 0.75)]) if vals_sorted.size else 200
         ink_cut = max(40, min(150, paper - 30))
         threshold = max(1, int(height * 0.05))
-        col_dark = []
-        for x in range(width):
-            dark = sum(1 for y in range(height) if pix[x, y] < ink_cut)
-            col_dark.append(dark)
+        col_dark = (arr < ink_cut).sum(axis=0).tolist()
 
         segments: list[tuple[int, int]] = []
         in_run = False
@@ -1067,7 +1099,8 @@ class RenderService:
         y1 = min(rgb.height, max(y0 + 1, y1))
         box = (x0, y0, x1, y1)
 
-        fill = self._sample_image_background(rgb.convert("RGBA"), box)
+        # Same result as on the RGBA copy (alpha is 255), without converting the whole image.
+        fill = self._sample_image_background(rgb, box)
         text_color = self._sample_image_text_color(rgb, box)
         ink = self._tight_ink_bbox(rgb, box)
         ink_box = ink or box
@@ -1145,37 +1178,34 @@ class RenderService:
                 break
         ink_cut = max(40, min(150, paper_level - 35))
 
-        px_work = working.load()
-        px_rgb = rgb.load()
-        # Column-wise paper reference from above/below the cover.
-        for x in range(x0, x1):
-            paper_colors: list[tuple[int, int, int]] = []
-            for yy in range(max(0, y0 - 8), y0):
-                r, g, b = px_rgb[x, yy][:3]
-                if (r + g + b) / 3 >= ink_cut + 10:
-                    paper_colors.append((r, g, b))
-            for yy in range(y1, min(rgb.height, y1 + 8)):
-                r, g, b = px_rgb[x, yy][:3]
-                if (r + g + b) / 3 >= ink_cut + 10:
-                    paper_colors.append((r, g, b))
-            if paper_colors:
-                pr = sum(c[0] for c in paper_colors) // len(paper_colors)
-                pg = sum(c[1] for c in paper_colors) // len(paper_colors)
-                pb = sum(c[2] for c in paper_colors) // len(paper_colors)
-            else:
-                fill = self._sample_image_background(working, (x0, y0, x1, y1))
-                pr, pg, pb = fill[0], fill[1], fill[2]
+        # Work on the cover plus 8 rows above and below only, not the whole image.
+        top = max(0, y0 - 8)
+        bottom = min(rgb.height, y1 + 8)
+        src = np.asarray(rgb.crop((x0, top, x1, bottom)).convert("RGB")).astype(np.int64)
+        cy0, cy1 = y0 - top, y1 - top
 
-            for y in range(y0, y1):
-                r, g, b = px_rgb[x, y][:3]
-                if (r + g + b) / 3 < ink_cut:
-                    # Soft blend for anti-aliased glyph edges.
-                    luma = (r + g + b) / 3.0
-                    t = max(0.0, min(1.0, (ink_cut - luma) / max(1.0, ink_cut - 20)))
-                    nr = int(r + (pr - r) * t)
-                    ng = int(g + (pg - g) * t)
-                    nb = int(b + (pb - b) * t)
-                    px_work[x, y] = (nr, ng, nb, 255)
+        # Column-wise paper reference from the 8 rows above and below the cover.
+        band = np.concatenate((src[:cy0], src[cy1:]), axis=0)
+        is_paper = band.sum(axis=2) / 3 >= ink_cut + 10
+        counts = is_paper.sum(axis=0)
+        paper = (band * is_paper[:, :, None]).sum(axis=0) // np.maximum(counts, 1)[:, None]
+        if (counts == 0).any():
+            # Columns with no paper above/below fall back to the band just above the cover.
+            fill = self._sample_image_background(working, (x0, y0, x1, y1))
+            paper[counts == 0] = fill[:3]
+
+        # Soft blend dark ink pixels toward the paper colour (anti-aliased glyph edges).
+        region = src[cy0:cy1]
+        luma = region.sum(axis=2) / 3.0
+        ink = luma < ink_cut
+        if not ink.any():
+            return
+        t = np.clip((ink_cut - luma) / max(1.0, ink_cut - 20), 0.0, 1.0)[:, :, None]
+        blended = np.trunc(region + (paper[None, :, :] - region) * t).astype(np.uint8)
+        out = np.array(working.crop((x0, y0, x1, y1)).convert("RGBA"))
+        out[ink, :3] = blended[ink]
+        out[ink, 3] = 255
+        working.paste(Image.fromarray(out), (x0, y0))  # 4 channels: RGBA
 
     def _measure_styled_text_width(self, text: str, style: ImageTextStyle) -> int:
         if not text:
@@ -1271,21 +1301,18 @@ class RenderService:
     ) -> tuple[int, int, int, int] | None:
         region = rgb.crop(box).convert("L")
         w, h = region.size
-        pix = region.load()
-        vals = [pix[x, y] for y in range(0, h, max(1, h // 20)) for x in range(0, w, max(1, w // 40))]
-        ordered = sorted(vals) if vals else [200]
-        paper = ordered[int(len(ordered) * 0.75)]
+        arr = np.asarray(region)
+        sample = arr[:: max(1, h // 20), :: max(1, w // 40)]
+        ordered = np.sort(sample, axis=None) if sample.size else np.array([200])
+        paper = int(ordered[int(len(ordered) * 0.75)])
         ink_cut = max(40, min(150, paper - 30))
-        min_x, min_y, max_x, max_y = w, h, -1, -1
-        for y in range(h):
-            for x in range(w):
-                if pix[x, y] < ink_cut:
-                    min_x = min(min_x, x)
-                    min_y = min(min_y, y)
-                    max_x = max(max_x, x)
-                    max_y = max(max_y, y)
-        if max_x < 0:
+        ink = arr < ink_cut
+        rows = np.flatnonzero(ink.any(axis=1))
+        if rows.size == 0:
             return None
+        cols = np.flatnonzero(ink.any(axis=0))
+        min_x, max_x = int(cols[0]), int(cols[-1])
+        min_y, max_y = int(rows[0]), int(rows[-1])
         return (box[0] + min_x, box[1] + min_y, box[0] + max_x + 1, box[1] + max_y + 1)
 
     @staticmethod
@@ -1458,31 +1485,29 @@ class RenderService:
         band = img.crop((x0, max(0, y0 - 3), x1, max(1, y0)))
         if band.width == 0 or band.height == 0:
             return (255, 255, 255, 255)
-        colors = list(band.getdata())
-        if not colors:
+        colors = np.asarray(band).reshape(band.width * band.height, -1).astype(np.int64)
+        if colors.shape[0] == 0:
             return (255, 255, 255, 255)
-        r = sum(c[0] for c in colors) // len(colors)
-        g = sum(c[1] for c in colors) // len(colors)
-        b = sum(c[2] for c in colors) // len(colors)
-        a = sum(c[3] for c in colors) // len(colors) if len(colors[0]) > 3 else 255
+        means = colors.sum(axis=0) // colors.shape[0]
+        r, g, b = int(means[0]), int(means[1]), int(means[2])
+        a = int(means[3]) if colors.shape[1] > 3 else 255
         return (r, g, b, a)
 
     @staticmethod
     def _sample_image_text_color(img: Image.Image, box: tuple[int, int, int, int]) -> tuple[int, int, int]:
         """Use the darkest ink core (not AA edges) so redraw matches true print color."""
         region = img.crop(box)
-        pixels = list(region.getdata())
-        if not pixels:
+        pixels = np.asarray(region).reshape(region.width * region.height, -1)[:, :3].astype(np.int64)
+        if pixels.shape[0] == 0:
             return (0, 0, 0)
-        ranked = sorted(pixels, key=lambda c: sum(c[:3]))
-        floor = sum(ranked[0][:3]) / 3.0
+        sums = pixels.sum(axis=1)
+        ranked = pixels[np.argsort(sums, kind="stable")]  # stable, like sorted()
+        floor = int(sums.min()) / 3.0
         # Only pixels near the true floor — excludes anti-aliased fringes.
-        darks = [c for c in ranked if sum(c[:3]) / 3.0 <= floor + 18]
+        darks = ranked[ranked.sum(axis=1) / 3.0 <= floor + 18]
         if len(darks) < 4:
             darks = ranked[: max(4, len(ranked) // 50)]
-        r = sum(c[0] for c in darks) // len(darks)
-        g = sum(c[1] for c in darks) // len(darks)
-        b = sum(c[2] for c in darks) // len(darks)
+        r, g, b = (int(v) for v in darks.sum(axis=0) // len(darks))
         return (r, g, b)
 
     @staticmethod

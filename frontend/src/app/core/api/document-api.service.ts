@@ -27,6 +27,11 @@ export class DocumentApiService {
     return this.http.get<DocumentMeta>(`${this.base}/documents/${documentId}`);
   }
 
+  /** Tells the server the document is still open, so the retention cleanup keeps it. */
+  heartbeat(documentId: string): Observable<void> {
+    return this.http.post<void>(`${this.base}/documents/${documentId}/heartbeat`, {});
+  }
+
   getStatus(documentId: string): Observable<DocumentStatusResponse> {
     return this.http.get<DocumentStatusResponse>(`${this.base}/documents/${documentId}/status`);
   }

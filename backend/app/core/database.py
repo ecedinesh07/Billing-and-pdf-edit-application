@@ -7,7 +7,7 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
-_engine_kwargs: dict = {"echo": settings.debug}
+_engine_kwargs: dict = {"echo": settings.sql_echo}
 if settings.database_url.startswith("sqlite"):
     _engine_kwargs["connect_args"] = {"check_same_thread": False}
 elif settings.database_url.startswith("postgresql"):

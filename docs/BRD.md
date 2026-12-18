@@ -116,7 +116,22 @@ Edit operations are immutable (`replace_text`, `insert_text`, `delete_text`, …
 
 ## 9. Open decisions (before production)
 
-Max upload size/pages, extra image formats, image→PDF export, retention, auth for MVP, OCR engine, font strategy, table editing phase, handwriting, languages, comparison UI, watermark/label, backend/Postgres hosts, concurrency limits, Phase 2 quotas.
+Full status per item: `docs/OPEN_DECISIONS.md`.
+
+**Decided:**
+- Image formats: PNG and JPG/JPEG only. An image downloaded as an image keeps its input format; image input can also be downloaded as a PDF (user chooses).
+- Retention: delete the document after the download is fully sent. If the user does not download, a cleanup every 30 minutes removes only documents with no activity for 30 minutes. A document open in the editor is kept for as long as it stays open. See `document_text_correction_editor_BRD_v0.1.md` §23.
+- Anonymous editing is allowed in the MVP; no login.
+- Languages: English and Indian languages; Tamil is required for the MVP.
+- No original-vs-edited comparison. No handwriting support and no watermark/label in the MVP.
+- Hosting: frontend on Firebase Hosting, backend on Render (free), PostgreSQL on Neon (free).
+- Maximum concurrent processing jobs: 3, configurable.
+
+**Defaults to confirm:** 20 MB upload limit, 50 PDF pages, edit history shown in the MVP UI.
+
+**Later (future phases):** Google and Microsoft (Outlook) sign-in; table/cell editing (Phase 2); watermark/label; login and quota for AI editing (Phase 2).
+
+**To explore and discuss:** OCR engine (with license review), font matching strategy, handwritten text support.
 
 See also: `.cursor/rules/document-editor.mdc` for mandatory engineering invariants.
 

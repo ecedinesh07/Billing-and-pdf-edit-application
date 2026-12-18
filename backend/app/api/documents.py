@@ -1,12 +1,13 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.schemas.document import DocumentResponse, DocumentStatusResponse, NormalizedDocument
 from app.services.document_service import DocumentService
+from app.services.retention_service import touch_document
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -29,6 +30,14 @@ async def get_document(document_id: UUID, db: AsyncSession = Depends(get_db)) ->
         created_at=document.created_at,
         updated_at=document.updated_at,
     )
+
+
+@router.post("/{document_id}/heartbeat", status_code=status.HTTP_204_NO_CONTENT)
+async def heartbeat(document_id: UUID, db: AsyncSession = Depends(get_db)) -> Response:
+    """Sent by the editor while the document is open, so the cleanup job keeps it."""
+    if not await touch_document(db, document_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{document_id}/status", response_model=DocumentStatusResponse)

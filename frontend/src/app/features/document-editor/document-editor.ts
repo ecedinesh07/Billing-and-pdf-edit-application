@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 
 import { apiErrorMessage } from '../../core/api/api-error';
 import { DocumentApiService } from '../../core/api/document-api.service';
@@ -13,6 +13,9 @@ import {
 } from '../../shared/models/document.model';
 import { ToastService } from '../../shared/toast/toast.service';
 
+/** The server deletes documents with no activity for 30 minutes; ping well inside that window. */
+const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
+
 @Component({
   selector: 'app-document-editor',
   standalone: true,
@@ -20,8 +23,9 @@ import { ToastService } from '../../shared/toast/toast.service';
   templateUrl: './document-editor.html',
   styleUrl: './document-editor.scss',
 })
-export class DocumentEditor implements OnInit {
+export class DocumentEditor implements OnInit, OnDestroy {
   private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
   private readonly api = inject(DocumentApiService);
   private readonly toast = inject(ToastService);
 
@@ -35,6 +39,7 @@ export class DocumentEditor implements OnInit {
   readonly pageIndex = signal(0);
   /** Bumps after apply/undo/redo so the left preview reloads edited pixels. */
   readonly previewRevision = signal(0);
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   ngOnInit(): void {
     const id = this.route.snapshot.paramMap.get('documentId');
@@ -44,6 +49,32 @@ export class DocumentEditor implements OnInit {
       return;
     }
     this.load(id);
+    this.startHeartbeat(id);
+  }
+
+  ngOnDestroy(): void {
+    this.stopHeartbeat();
+  }
+
+  private startHeartbeat(id: string): void {
+    const beat = () =>
+      this.api.heartbeat(id).subscribe({
+        error: (err) => {
+          if (err?.status === 404) {
+            this.stopHeartbeat();
+            this.toast.show('This document is no longer available. Please upload it again.', 'danger', 0);
+          }
+        },
+      });
+    beat();
+    this.heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 
   get documentId(): string {
@@ -143,7 +174,14 @@ export class DocumentEditor implements OnInit {
     this.api.export(this.documentId).subscribe({
       next: (res) => {
         this.busy.set(false);
+        if (res.status !== 'COMPLETED') {
+          this.showApiError(null, 'Export failed');
+          return;
+        }
         window.open(this.api.downloadUrl(this.documentId, res.export_id), '_blank');
+        // The server deletes the document once the download finishes (retention policy),
+        // so this editor cannot keep working on it.
+        void this.router.navigateByUrl('/');
       },
       error: (err) => {
         this.showApiError(err, 'Export failed');

@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     app_name: str = "Document Text Correction Engine"
     api_prefix: str = "/api/v1"
     debug: bool = True
+    # Log every SQL statement. Slow; turn on only while debugging queries.
+    sql_echo: bool = False
 
     # Local default: SQLite (no Postgres required). Neon sets DATABASE_URL in production.
     database_url: str = f"sqlite+aiosqlite:///{(_BACKEND / 'storage' / 'docedit.db').as_posix()}"
@@ -67,8 +69,22 @@ class Settings(BaseSettings):
     }
     allowed_extensions: set[str] = {".pdf", ".jpg", ".jpeg", ".png"}
 
-    # Temporary processing retention (hours)
-    temp_file_retention_hours: int = 24
+    # Retention (BRD §23): a document is deleted once its download is fully sent.
+    # Otherwise the cleanup job removes documents older than retention_minutes.
+    retention_minutes: int = 30
+    cleanup_interval_minutes: int = 30
+
+    # Heavy processing (PDF analysis, OCR, page rendering, export) runs at most this many at once.
+    # Further jobs wait up to job_queue_timeout_seconds, then the API answers 503 (server busy).
+    max_concurrent_jobs: int = 3
+    job_queue_timeout_seconds: int = 120
+    # Start the worker processes and load the OCR models when the app starts,
+    # so the first uploads do not wait for it. Each warm worker holds about 250 MB.
+    prewarm_workers: bool = True
+    # CPU threads each OCR worker may use. 0 = share the CPU cores evenly between the
+    # max_concurrent_jobs workers (at most 4 each), so parallel OCR jobs do not fight
+    # over the same cores. On a small shared server (Render free tier) set 1.
+    ocr_threads: int = 0
 
     @model_validator(mode="after")
     def normalize_database_urls(self) -> "Settings":

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings, get_settings
+from app.core.jobs import JobRunner, ServerBusyError, get_job_runner
 from app.models.document import (
     Document,
     DocumentPage,
@@ -20,8 +21,9 @@ from app.models.document import (
     OperationStatus,
     TextBlock,
 )
-from app.services.render_service import AppliedEdit, GlyphSource, RenderService
+from app.services.render_service import AppliedEdit, GlyphSource
 from app.services.storage_service import StorageService
+from app.workers import tasks
 
 
 class ExportService:
@@ -30,12 +32,12 @@ class ExportService:
         db: AsyncSession,
         settings: Settings | None = None,
         storage: StorageService | None = None,
-        renderer: RenderService | None = None,
+        jobs: JobRunner | None = None,
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
         self.storage = storage or StorageService(self.settings)
-        self.renderer = renderer or RenderService()
+        self.jobs = jobs or get_job_runner()
 
     async def export(self, document_id: uuid.UUID, output_format: str | None = None) -> ExportJob:
         result = await self.db.execute(
@@ -62,17 +64,20 @@ class ExportService:
 
             edits = await self._load_applied_edits(document)
             glyph_sources = self._glyph_sources(document)
-            self.renderer.render(
-                original=original,
-                dest=dest,
-                mime_type=document.mime_type,
-                edits=edits,
-                glyph_sources=glyph_sources,
-            )
+            with self.jobs.document_busy(document_id):
+                await self.jobs.run(
+                    tasks.render_document, original, dest, document.mime_type, edits, glyph_sources
+                )
 
             job.storage_key = storage_key
             job.status = "COMPLETED"
             document.status = DocumentStatus.COMPLETED
+        except ServerBusyError:
+            job.status = "FAILED"
+            job.error_message = "Server busy"
+            document.status = DocumentStatus.EDITING if document.page_count else DocumentStatus.READY
+            await self.db.commit()
+            raise
         except Exception as exc:  # noqa: BLE001
             job.status = "FAILED"
             job.error_message = str(exc)
@@ -105,16 +110,19 @@ class ExportService:
                 )
         return sources
 
-    async def _load_applied_edits(self, document: Document) -> list[AppliedEdit]:
+    async def _applied_operations(self, document_id: uuid.UUID) -> list[EditOperation]:
         result = await self.db.execute(
             select(EditOperation)
             .where(
-                EditOperation.document_id == document.id,
+                EditOperation.document_id == document_id,
                 EditOperation.status == OperationStatus.APPLIED,
             )
             .order_by(EditOperation.created_at.asc())
         )
-        operations = list(result.scalars().all())
+        return list(result.scalars().all())
+
+    async def _load_applied_edits(self, document: Document) -> list[AppliedEdit]:
+        operations = await self._applied_operations(document.id)
 
         page_by_id = {page.id: page for page in document.pages}
         block_by_id: dict[uuid.UUID, TextBlock] = {}
@@ -150,67 +158,80 @@ class ExportService:
         return path
 
     async def live_page_preview(self, document_id: uuid.UUID, page_number: int) -> Path | None:
-        """Raster preview with applied edits (editor left pane). Returns None if no edits."""
+        """Raster preview of one page with its applied edits (editor left pane).
+
+        Returns None when this page has no edits; the plain page preview is used then.
+        Only this page's edits are fingerprinted and rendered, so its cached preview stays
+        valid while other pages are edited, and the cache check loads no text blocks.
+        """
         result = await self.db.execute(
-            select(Document)
-            .where(Document.id == document_id)
-            .options(selectinload(Document.pages).selectinload(DocumentPage.text_blocks))
+            select(Document).where(Document.id == document_id).options(selectinload(Document.pages))
         )
         document = result.scalar_one_or_none()
         if document is None:
             raise LookupError("Document not found")
 
-        edits = await self._load_applied_edits(document)
-        if not edits:
+        page_number_by_id = {page.id: page.page_number for page in document.pages}
+        page_ops = [
+            op
+            for op in await self._applied_operations(document_id)
+            # Same rule as _load_applied_edits: an edit without a known page belongs to page 1.
+            if page_number_by_id.get(op.page_id, 1) == page_number
+        ]
+        if not page_ops:
             return None
 
-        fingerprint = self._edits_fingerprint(edits)
+        fingerprint = self._ops_fingerprint(page_ops, page_number)
         # Bump render_tag when preview compositing changes so stale ghost caches are skipped.
-        render_tag = "r6"
-        preview_key = f"{document_id}/live_p{page_number}_{render_tag}_{fingerprint}.png"
+        render_tag = "r8"
+        # JPEG uploads get a JPEG preview (like their unedited preview): much faster to save than PNG.
+        ext = ".jpg" if document.mime_type == "image/jpeg" else ".png"
+        preview_key = f"{document_id}/live_p{page_number}_{render_tag}_{fingerprint}{ext}"
         preview_path = self.storage.working_path(preview_key)
         if preview_path.exists():
             return preview_path
 
+        # Cache miss: load text blocks for font details (and glyph sources for images).
+        result = await self.db.execute(
+            select(Document)
+            .where(Document.id == document_id)
+            .options(selectinload(Document.pages).selectinload(DocumentPage.text_blocks))
+            .execution_options(populate_existing=True)
+        )
+        document = result.scalar_one()
+        edits = [e for e in await self._load_applied_edits(document) if e.page_number == page_number]
+
         preview_path.parent.mkdir(parents=True, exist_ok=True)
         original = self.storage.resolve_original(document.original_storage_key)
-        glyph_sources = self._glyph_sources(document)
 
-        if document.mime_type == "application/pdf":
-            edited_key = f"{document_id}/live_{render_tag}_{fingerprint}.pdf"
-            edited_pdf = self.storage.working_path(edited_key)
-            if not edited_pdf.exists():
-                self.renderer.render(
-                    original=original,
-                    dest=edited_pdf,
-                    mime_type=document.mime_type,
-                    edits=edits,
-                    glyph_sources=glyph_sources,
+        with self.jobs.document_busy(document_id):
+            if document.mime_type == "application/pdf":
+                # Render only this page in memory and raster it; no edited PDF is saved.
+                await self.jobs.run(
+                    tasks.render_pdf_page_with_edits, original, page_number, edits, preview_path
                 )
-            from app.services.pdf_service import PdfService
-
-            PdfService().render_page_preview(edited_pdf, page_number, preview_path)
-        else:
-            self.renderer.render(
-                original=original,
-                dest=preview_path,
-                mime_type=document.mime_type,
-                edits=edits,
-                glyph_sources=glyph_sources,
-            )
+            else:
+                await self.jobs.run(
+                    tasks.render_document,
+                    original,
+                    preview_path,
+                    document.mime_type,
+                    edits,
+                    self._glyph_sources(document),
+                )
 
         self._cleanup_stale_live_previews(document_id, page_number, keep=preview_path)
         return preview_path
 
     @staticmethod
-    def _edits_fingerprint(edits: list[AppliedEdit]) -> str:
-        # Stable cache key from applied edit stack (order + values).
+    def _ops_fingerprint(ops: list[EditOperation], page_number: int) -> str:
+        # Stable cache key from this page's applied edit stack (order + values).
         parts = [
-            f"{e.operation_type}:{e.page_number}:{e.old_value}->{e.new_value}:{e.block_id or ''}"
-            for e in edits
+            f"{op.operation_type.value}:{page_number}:{op.old_value}->{op.new_value}:{op.block_id or ''}"
+            for op in ops
         ]
         digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
-        return f"{len(edits)}_{digest}"
+        return f"{len(ops)}_{digest}"
 
     def _cleanup_stale_live_previews(
         self,
@@ -223,7 +244,9 @@ class ExportService:
         if not folder.exists():
             return
         prefix = f"live_p{page_number}_"
-        for path in folder.glob(f"{prefix}*.png"):
+        for path in folder.glob(f"{prefix}*"):
+            if path.suffix.lower() not in {".png", ".jpg"}:
+                continue
             if path.resolve() != keep.resolve():
                 try:
                     path.unlink(missing_ok=True)

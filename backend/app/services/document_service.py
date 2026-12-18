@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import Settings, get_settings
+from app.core.jobs import JobRunner, ServerBusyError, get_job_runner
 from app.models.document import (
     Document,
     DocumentPage,
@@ -17,10 +19,9 @@ from app.models.document import (
     SourceType,
     TextBlock,
 )
-from app.services.image_service import ImageService
-from app.services.ocr_service import OcrService
-from app.services.pdf_service import PdfService
+from app.services.retention_service import delete_document
 from app.services.storage_service import StorageService, sanitize_filename
+from app.workers import tasks
 
 
 class DocumentService:
@@ -29,16 +30,12 @@ class DocumentService:
         db: AsyncSession,
         settings: Settings | None = None,
         storage: StorageService | None = None,
-        pdf: PdfService | None = None,
-        images: ImageService | None = None,
-        ocr: OcrService | None = None,
+        jobs: JobRunner | None = None,
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
         self.storage = storage or StorageService(self.settings)
-        self.pdf = pdf or PdfService()
-        self.images = images or ImageService()
-        self.ocr = ocr or OcrService()
+        self.jobs = jobs or get_job_runner()
 
     def validate_upload(self, filename: str, content_type: str | None, size: int) -> tuple[str, str]:
         if size <= 0:
@@ -94,7 +91,13 @@ class DocumentService:
         await self.db.refresh(document)
 
         try:
-            await self._analyze_and_index(document)
+            with self.jobs.document_busy(document.id):
+                await self._analyze_and_index(document)
+        except ServerBusyError:
+            # No slot came free in time: drop this upload so the user can simply retry.
+            await self.db.rollback()
+            await delete_document(self.db, document.id, self.settings)
+            raise
         except Exception as exc:  # noqa: BLE001 — surface as document failure status
             document.status = DocumentStatus.FAILED
             document.error_message = str(exc)
@@ -116,7 +119,7 @@ class DocumentService:
         await self.db.commit()
 
     async def _index_pdf(self, document: Document, path: Path) -> None:
-        analysis = self.pdf.analyze(path)
+        analysis = await self.jobs.run(tasks.analyze_pdf, path)
         if analysis.page_count > self.settings.max_pdf_pages:
             raise ValueError(f"PDF exceeds max page count ({self.settings.max_pdf_pages})")
 
@@ -125,6 +128,7 @@ class DocumentService:
             SourceType.TEXT_PDF if analysis.is_text_based else SourceType.SCANNED_PDF
         )
 
+        scanned_pages: list[tuple[DocumentPage, int, str]] = []
         for page in analysis.pages:
             page_row = DocumentPage(
                 document_id=document.id,
@@ -155,25 +159,42 @@ class DocumentService:
                         )
                     )
             else:
-                # Scanned PDF: render page to working storage then OCR (pluggable).
+                # Scanned PDF: render each page to working storage, then OCR it (below).
                 preview_key = f"{document.id}/page_{page.page_number}.png"
-                preview_path = self.storage.working_path(preview_key)
-                self.pdf.render_page_preview(path, page.page_number, preview_path)
                 page_row.preview_storage_key = preview_key
-                document.status = DocumentStatus.OCR_RUNNING
-                await self.db.flush()
-                for ocr_block in self.ocr.extract(preview_path, page.page_number):
+                scanned_pages.append((page_row, page.page_number, preview_key))
+
+        if scanned_pages:
+            document.status = DocumentStatus.OCR_RUNNING
+            await self.db.flush()
+            # OCR several pages at once, but leave one job slot free for other users.
+            per_document = asyncio.Semaphore(max(1, self.jobs.max_jobs - 1))
+
+            async def ocr_page(page_number: int, preview_key: str):
+                async with per_document:
+                    return await self.jobs.run(
+                        tasks.render_and_ocr_pdf_page,
+                        path,
+                        page_number,
+                        self.storage.working_path(preview_key),
+                    )
+
+            results = await asyncio.gather(
+                *(ocr_page(number, key) for _, number, key in scanned_pages)
+            )
+            for (page_row, _, _), ocr_blocks in zip(scanned_pages, results):
+                for ocr_block in ocr_blocks:
                     self.db.add(self._text_block_from_ocr(document.id, page_row.id, ocr_block))
 
     async def _index_image(self, document: Document, path: Path) -> None:
-        meta = self.images.inspect(path)
+        meta = await self.jobs.run(tasks.inspect_image, path)
         document.page_count = 1
         document.source_type = SourceType.IMAGE
         document.status = DocumentStatus.OCR_RUNNING
         await self.db.flush()
 
         working_key = f"{document.id}/working{Path(document.original_filename).suffix.lower()}"
-        self.images.create_working_copy(path, self.storage.working_path(working_key))
+        await self.jobs.run(tasks.create_image_working_copy, path, self.storage.working_path(working_key))
 
         page_row = DocumentPage(
             document_id=document.id,
@@ -185,7 +206,8 @@ class DocumentService:
         self.db.add(page_row)
         await self.db.flush()
 
-        for ocr_block in self.ocr.extract(self.storage.working_path(working_key), 1):
+        ocr_blocks = await self.jobs.run(tasks.ocr_extract, self.storage.working_path(working_key), 1)
+        for ocr_block in ocr_blocks:
             self.db.add(self._text_block_from_ocr(document.id, page_row.id, ocr_block))
 
     @staticmethod
@@ -219,7 +241,7 @@ class DocumentService:
         # Prefer edited live preview so the left pane matches download output.
         from app.services.export_service import ExportService
 
-        live = await ExportService(self.db, self.settings, self.storage).live_page_preview(
+        live = await ExportService(self.db, self.settings, self.storage, self.jobs).live_page_preview(
             document_id, page_number
         )
         if live is not None:
@@ -249,7 +271,8 @@ class DocumentService:
             preview_path = self.storage.working_path(preview_key)
             if not preview_path.exists():
                 original = self.storage.resolve_original(document.original_storage_key)
-                self.pdf.render_page_preview(original, page_number, preview_path)
+                with self.jobs.document_busy(document.id):
+                    await self.jobs.run(tasks.render_pdf_page_preview, original, page_number, preview_path)
             page.preview_storage_key = preview_key
             await self.db.commit()
             return preview_path

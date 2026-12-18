@@ -8,6 +8,7 @@ Low-confidence results are retained with `confidence` for UI confirmation (Rule 
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -27,9 +28,69 @@ class OcrBlock:
 
 @lru_cache(maxsize=1)
 def _get_engine():
+    _use_fast_onnx_sessions()
     from rapidocr_onnxruntime import RapidOCR
 
     return RapidOCR()
+
+
+def _use_fast_onnx_sessions() -> None:
+    """Make OCR about 2x faster on new documents.
+
+    RapidOCR turns off ONNX Runtime's CPU memory arena, so every new input shape
+    (every new page size and text-line width) plans its memory from scratch. In
+    tests that made a page take about 12 s instead of 5.5 s. We turn the arena on
+    and shrink it after every run, so memory stays bounded: about 245 MB per worker
+    process instead of 170 MB (about 900 MB without the shrink).
+
+    Written for rapidocr-onnxruntime 1.4.x (pinned in requirements.txt). If its
+    internals change, OCR keeps working with the library defaults.
+    """
+    try:
+        import onnxruntime as ort
+        from rapidocr_onnxruntime.utils import infer_engine
+    except ImportError:
+        return
+
+    session_cls = getattr(infer_engine, "OrtInferSession", None)
+    original_opts = getattr(session_cls, "_init_sess_opts", None)
+    if session_cls is None or original_opts is None or getattr(session_cls, "_fast_sessions", False):
+        return
+
+    threads = _ocr_threads()
+    run_options = ort.RunOptions()
+    run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+
+    def init_sess_opts(config):
+        opts = original_opts(config)
+        opts.enable_cpu_mem_arena = True
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        return opts
+
+    def call(self, input_content):
+        input_dict = dict(zip(self.get_input_names(), [input_content]))
+        return self.session.run(self.get_output_names(), input_dict, run_options)
+
+    session_cls._init_sess_opts = staticmethod(init_sess_opts)
+    session_cls.__call__ = call
+    session_cls._fast_sessions = True
+
+
+def _ocr_threads() -> int:
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if settings.ocr_threads > 0:
+        return settings.ocr_threads
+    # Capped at 4: in tests more threads made OCR slower, not faster (14 threads: 51 s
+    # for a 5-page scan; 4 threads: 33 s).
+    return max(1, min(4, (os.cpu_count() or 1) // max(1, settings.max_concurrent_jobs)))
+
+
+def warm_up() -> None:
+    """Load the OCR models now, so the first real page does not pay for it."""
+    _get_engine()
 
 
 class OcrService:

@@ -1,13 +1,18 @@
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.api import documents, edits, exports, uploads
 from app.core.config import get_settings
 from app.core.database import Base, engine
+from app.core.jobs import ServerBusyError, get_job_runner, shutdown_job_runner
 from app.models import document as _models  # noqa: F401 — register metadata
+from app.services.retention_service import run_cleanup_loop
 
 
 @asynccontextmanager
@@ -17,8 +22,20 @@ async def lifespan(_: FastAPI):
         path.mkdir(parents=True, exist_ok=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    yield
-    await engine.dispose()
+    background = [asyncio.create_task(run_cleanup_loop(settings))]
+    if settings.prewarm_workers:
+        # In the background, so the server answers health checks while workers start.
+        background.append(asyncio.create_task(get_job_runner().prewarm()))
+    try:
+        yield
+    finally:
+        for task in background:
+            task.cancel()
+        for task in background:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        shutdown_job_runner()
+        await engine.dispose()
 
 
 def create_app() -> FastAPI:
@@ -45,6 +62,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(ServerBusyError)
+    async def server_busy(_: Request, exc: ServerBusyError) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "30"})
 
     prefix = settings.api_prefix
     app.include_router(uploads.router, prefix=prefix)
