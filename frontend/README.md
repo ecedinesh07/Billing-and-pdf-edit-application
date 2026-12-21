@@ -1,6 +1,4 @@
-# EasyDoc
-
-Easy Doc Correct
+# Eazypdfeditor(Simple, fast, online PDF editing)
 
 EasyDoc corrects text in a document you already have. Upload a PDF, JPG, or PNG, change only the words you choose, and download a file that still looks like the original. It works on real documents such as receipts, bills, invoices, quotations, and statements, and it does not rebuild them from a template.
 
