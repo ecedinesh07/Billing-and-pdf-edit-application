@@ -19,15 +19,7 @@ export class SiteHeader {
   readonly menuOpen = signal(false);
   readonly themeOpen = signal(false);
 
-  /** Placeholder menus for layout/testing — routes fall back to home for now. */
-  readonly navItems: NavItem[] = [
-    { label: 'Home', path: '/', exact: true },
-    { label: 'Documents', path: '/' },
-    { label: 'Templates', path: '/' },
-    { label: 'Reports', path: '/' },
-    { label: 'Settings', path: '/' },
-    { label: 'Help', path: '/' },
-  ];
+  readonly navItems: NavItem[] = [{ label: 'Home', path: '/', exact: true }];
 
   toggleMenu(): void {
     this.menuOpen.update((v) => !v);

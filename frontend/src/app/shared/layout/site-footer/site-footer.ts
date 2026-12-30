@@ -13,19 +13,7 @@ export class SiteFooter {
   readonly columns = [
     {
       title: 'Product',
-      links: [
-        { label: 'Home', path: '/' },
-        { label: 'Documents', path: '/' },
-        { label: 'Templates', path: '/' },
-      ],
-    },
-    {
-      title: 'Workspace',
-      links: [
-        { label: 'Reports', path: '/' },
-        { label: 'Settings', path: '/' },
-        { label: 'Help Center', path: '/' },
-      ],
+      links: [{ label: 'Home', path: '/' }],
     },
     {
       title: 'Company',
